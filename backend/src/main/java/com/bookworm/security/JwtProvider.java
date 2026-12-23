@@ -20,7 +20,7 @@ import java.util.UUID;
 @Component
 public class JwtProvider {
 
-    @Value("${app.jwt.secret}")
+    @Value("${app.jwt.secret:}")
     private String jwtSecret;
 
     @Getter
@@ -34,6 +34,10 @@ public class JwtProvider {
 
     @PostConstruct
     void init() {
+        if (jwtSecret == null || jwtSecret.isBlank()) {
+            this.signingKey = Jwts.SIG.HS256.key().build();
+            return;
+        }
         byte[] keyBytes;
         try {
             keyBytes = Decoders.BASE64.decode(jwtSecret);

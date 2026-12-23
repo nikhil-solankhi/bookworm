@@ -120,7 +120,7 @@ jobs:
       - name: Login to Amazon ECR
         if: vars.AWS_ROLE_ARN != ''
         id: login-ecr
-        uses: aws-actions/aws-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build Backend Docker Image
         run: docker build -t bookworm-backend:${{ github.sha }} backend
