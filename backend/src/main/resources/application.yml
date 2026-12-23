@@ -22,7 +22,7 @@ server:
 
 app:
   jwt:
-    secret: ${JWT_SECRET:Y2hhbmdlLXRoaXMtaW4tcHJvZHVjdGlvbi1ib29rd29ybS1zZWNyZXQta2V5LTI1Ng==}
+    secret: ${JWT_SECRET:}
     access-expiration-seconds: ${JWT_ACCESS_EXPIRATION:3600}
     refresh-expiration-seconds: ${JWT_REFRESH_EXPIRATION:604800}
   cors:

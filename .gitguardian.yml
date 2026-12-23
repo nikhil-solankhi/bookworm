@@ -1,0 +1,13 @@
+version: 2
+
+secret:
+  ignored_paths:
+    - "infra/cloudformation/**"
+    - "backend/src/test/**"
+    - "docs/**"
+    - "README.md"
+  ignored_matches:
+    - name: CloudFormation Secrets Manager dynamic reference
+      match: "secretsmanager"
+    - name: Demo placeholder password
+      match: "Password@123"
