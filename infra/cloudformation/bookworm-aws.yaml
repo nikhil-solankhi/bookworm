@@ -1,0 +1,288 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Book Worm Online Bookstore Platform — AWS Production Infrastructure (App Runner, ECR, Multi-AZ RDS PostgreSQL, Secrets Manager, CloudWatch, X-Ray)
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+  BackendImageTag:
+    Type: String
+    Default: latest
+
+Resources:
+  # 1. Networking (VPC, Private Subnets for RDS, Security Groups)
+  BookwormVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub bookworm-${EnvironmentName}-vpc
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref BookwormVpc
+      CidrBlock: 10.20.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub bookworm-${EnvironmentName}-private-a
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref BookwormVpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub bookworm-${EnvironmentName}-private-b
+
+  AppRunnerVpcConnectorSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for AWS App Runner VPC Connector
+      VpcId: !Ref BookwormVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref VpcCidr
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow PostgreSQL traffic only from App Runner VPC Connector
+      VpcId: !Ref BookwormVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AppRunnerVpcConnectorSg
+
+  # 2. ECR Repositories
+  BackendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub bookworm-backend-${EnvironmentName}
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 20 tagged images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 20
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+  FrontendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub bookworm-frontend-${EnvironmentName}
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+
+  # 3. Secrets Manager (Database Credentials & JWT Signing Key)
+  DbCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub bookworm/${EnvironmentName}/db-credentials
+      Description: RDS PostgreSQL master credentials for Book Worm
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"bookworm_app"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub bookworm/${EnvironmentName}/jwt-secret
+      Description: HS256 JWT signing secret for Book Worm API
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+
+  # 4. RDS PostgreSQL (Multi-AZ Encrypted)
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Book Worm RDS PostgreSQL
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  BookwormDatabase:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub bookworm-${EnvironmentName}-pg
+      Engine: postgres
+      EngineVersion: '16.4'
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: 50
+      MaxAllocatedStorage: 200
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: true
+      PubliclyAccessible: false
+      DBName: bookworm
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbCredentialsSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbCredentialsSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      BackupRetentionPeriod: 14
+      DeletionProtection: true
+      EnableCloudwatchLogsExports:
+        - postgresql
+        - upgrade
+
+  # 5. Observability (CloudWatch Log Group & X-Ray Tracing Configuration)
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apprunner/bookworm-backend-${EnvironmentName}
+      RetentionInDays: 30
+
+  AppRunnerObservabilityConfig:
+    Type: AWS::AppRunner::ObservabilityConfiguration
+    Properties:
+      ObservabilityConfigurationName: !Sub bookworm-xray-${EnvironmentName}
+      TraceConfiguration:
+        Vendor: AWSXRAY
+
+  # 6. IAM Roles for App Runner
+  AppRunnerEcrAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: build.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess
+
+  AppRunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BookwormRuntimeSecretsAndTracing
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DbCredentialsSecret
+                  - !Ref JwtSecret
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # 7. App Runner VPC Connector & Backend Service
+  AppRunnerVpcConnector:
+    Type: AWS::AppRunner::VpcConnector
+    Properties:
+      VpcConnectorName: !Sub bookworm-${EnvironmentName}-vpc-connector
+      Subnets:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      SecurityGroups:
+        - !Ref AppRunnerVpcConnectorSg
+
+  BookwormBackendService:
+    Type: AWS::AppRunner::Service
+    Properties:
+      ServiceName: !Sub bookworm-backend-${EnvironmentName}
+      SourceConfiguration:
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerEcrAccessRole.Arn
+        AutoDeploymentsEnabled: false
+        ImageRepository:
+          ImageIdentifier: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BackendEcrRepository}:${BackendImageTag}'
+          ImageRepositoryType: ECR
+          ImageConfiguration:
+            Port: '8080'
+            RuntimeEnvironmentVariables:
+              - Name: SPRING_PROFILES_ACTIVE
+                Value: prod
+              - Name: POSTGRES_HOST
+                Value: !GetAtt BookwormDatabase.Endpoint.Address
+              - Name: POSTGRES_PORT
+                Value: '5432'
+              - Name: POSTGRES_DB
+                Value: bookworm
+            RuntimeEnvironmentSecrets:
+              - Name: DB_USERNAME
+                Value: !Sub '${DbCredentialsSecret}:username::'
+              - Name: DB_PASSWORD
+                Value: !Sub '${DbCredentialsSecret}:password::'
+              - Name: JWT_SECRET
+                Value: !Ref JwtSecret
+      InstanceConfiguration:
+        Cpu: '1024'
+        Memory: '2048'
+        InstanceRoleArn: !GetAtt AppRunnerInstanceRole.Arn
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: /actuator/health
+        Interval: 10
+        Timeout: 5
+        HealthyThreshold: 1
+        UnhealthyThreshold: 5
+      NetworkConfiguration:
+        EgressConfiguration:
+          EgressType: VPC
+          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.Arn
+      ObservabilityConfiguration:
+        ObservabilityEnabled: true
+        ObservabilityConfigurationArn: !GetAtt AppRunnerObservabilityConfig.ObservabilityConfigurationArn
+
+Outputs:
+  BackendServiceUrl:
+    Description: AWS App Runner HTTPS URL for Book Worm Backend API
+    Value: !GetAtt BookwormBackendService.ServiceUrl
+  RdsEndpoint:
+    Description: Private RDS PostgreSQL endpoint
+    Value: !GetAtt BookwormDatabase.Endpoint.Address
+  BackendEcrUri:
+    Description: ECR Repository URI for Book Worm Backend
+    Value: !GetAtt BackendEcrRepository.RepositoryUri
